@@ -32,3 +32,7 @@ On first launch, macOS asks for **Accessibility** permission. The app needs it t
 - A global event tap watches scroll and extra-mouse-button events.
 - A scroll event comes from a wheel mouse if it is line-based, or if it is continuous with no gesture or momentum phase. The app reverses those events in place. Trackpad events (and Magic Mouse events) have a phase, so the app leaves them alone.
 - When you press a side button, the app swallows the press and posts a fake two-finger navigation swipe instead. The swipe uses undocumented event fields, so a future macOS update could break it.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md). Anyone can use, copy, modify and share this app for any noncommercial purpose. You may not sell it or use it commercially.

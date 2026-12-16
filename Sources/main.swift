@@ -19,6 +19,80 @@ enum Settings {
         get { defaults.object(forKey: sideButtonsKey) as? Bool ?? true }
         set { defaults.set(newValue, forKey: sideButtonsKey) }
     }
+
+    static let smoothScrollKey = "smoothScroll"
+    static var smoothScroll: Bool {
+        get { defaults.object(forKey: smoothScrollKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: smoothScrollKey) }
+    }
+}
+
+// MARK: - Smooth scrolling
+
+/// Turns each notch of a wheel mouse into a short glide: the scroll distance
+/// is added to a target, and pixel-based scroll events are posted every frame
+/// that cover a fixed fraction of the remaining distance (ease-out).
+final class SmoothScroller {
+    /// Marks events we post ourselves, so the event tap lets them through.
+    static let marker: Int64 = 0x4D46_5343   // "MFSC"
+
+    // Tuning.
+    private let pixelsPerLine = 80.0         // distance of one notch (fixed, no acceleration)
+    private let frameInterval = 1.0 / 120.0   // animation rate
+    private let fractionPerFrame = 0.15       // share of the remaining distance per frame (~200 ms glide)
+
+    private var remainingY = 0.0, remainingX = 0.0
+    private var carryY = 0.0, carryX = 0.0    // sub-pixel leftovers
+    private var flags: CGEventFlags = []
+    private var timer: DispatchSourceTimer?
+
+    /// `lines` are signed scroll amounts in lines (already reversed if needed).
+    func add(linesY: Double, linesX: Double, flags: CGEventFlags) {
+        self.flags = flags
+        let dy = linesY * pixelsPerLine, dx = linesX * pixelsPerLine
+        // Changing direction cancels the rest of the old glide.
+        remainingY = (dy != 0 && dy.sign != remainingY.sign) ? dy : remainingY + dy
+        remainingX = (dx != 0 && dx.sign != remainingX.sign) ? dx : remainingX + dx
+        startTimer()
+    }
+
+    func stop() {
+        timer?.cancel(); timer = nil
+        remainingY = 0; remainingX = 0; carryY = 0; carryX = 0
+    }
+
+    private func startTimer() {
+        guard timer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: frameInterval, leeway: .milliseconds(1))
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    private func tick() {
+        var stepY = remainingY * fractionPerFrame
+        var stepX = remainingX * fractionPerFrame
+        // Finish when less than a pixel is left.
+        if abs(remainingY) < 1 { stepY = remainingY }
+        if abs(remainingX) < 1 { stepX = remainingX }
+        remainingY -= stepY; remainingX -= stepX
+
+        // Only whole pixels can be posted; keep the fraction for later.
+        carryY += stepY; carryX += stepX
+        let pixelsY = carryY.rounded(.towardZero), pixelsX = carryX.rounded(.towardZero)
+        carryY -= pixelsY; carryX -= pixelsX
+
+        if pixelsY != 0 || pixelsX != 0,
+           let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                               wheel1: Int32(pixelsY), wheel2: Int32(pixelsX), wheel3: 0) {
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+            event.post(tap: .cgSessionEventTap)
+        }
+
+        if remainingY == 0 && remainingX == 0 { stop() }
+    }
 }
 
 // MARK: - Navigation swipe
@@ -61,6 +135,7 @@ enum NavigationSwipe {
 final class MouseFixer {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private let smoother = SmoothScroller()
 
     // Mouse buttons are numbered from 0: 3 = "back" side button, 4 = "forward".
     private static let backButton: Int64 = 3
@@ -103,9 +178,22 @@ final class MouseFixer {
             return Unmanaged.passUnretained(event)
 
         case .scrollWheel:
-            if Settings.reverseScroll && Self.isFromMouseWheel(event) {
-                Self.reverse(event)
+            if event.getIntegerValueField(.eventSourceUserData) == SmoothScroller.marker {
+                return Unmanaged.passUnretained(event)   // our own smooth-scroll event
             }
+            guard Self.isFromMouseWheel(event) else {
+                smoother.stop()   // trackpad took over: drop any running glide
+                return Unmanaged.passUnretained(event)
+            }
+            let sign = Settings.reverseScroll ? -1.0 : 1.0
+            // Notched wheels send line-based events: replace them with a glide.
+            if Settings.smoothScroll && event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 {
+                smoother.add(linesY: sign * Self.lines(event, axis: 1),
+                             linesX: sign * Self.lines(event, axis: 2),
+                             flags: event.flags)
+                return nil
+            }
+            if Settings.reverseScroll { Self.reverse(event) }
             return Unmanaged.passUnretained(event)
 
         case .otherMouseDown, .otherMouseUp:
@@ -141,6 +229,17 @@ final class MouseFixer {
         return phase == 0 && momentum == 0
     }
 
+    /// One notch in the event's direction: +1, -1 or 0. The amount is ignored on
+    /// purpose, because it includes the OS's scroll acceleration, and the owner
+    /// wants every notch to scroll the same distance however fast they spin.
+    private static func lines(_ event: CGEvent, axis: Int) -> Double {
+        var amount = event.getDoubleValueField(axis == 1 ? .scrollWheelEventFixedPtDeltaAxis1 : .scrollWheelEventFixedPtDeltaAxis2)
+        if amount == 0 {
+            amount = Double(event.getIntegerValueField(axis == 1 ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2))
+        }
+        return amount == 0 ? 0 : (amount > 0 ? 1 : -1)
+    }
+
     private static func reverse(_ event: CGEvent) {
         let d1 = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
         let d2 = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
@@ -166,6 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
 
     private let reverseItem = NSMenuItem(title: "Reverse Mouse Scrolling", action: #selector(toggleReverse), keyEquivalent: "")
+    private let smoothItem = NSMenuItem(title: "Smooth Mouse Scrolling", action: #selector(toggleSmooth), keyEquivalent: "")
     private let sideButtonsItem = NSMenuItem(title: "Side Buttons Go Back / Forward", action: #selector(toggleSideButtons), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "Grant Accessibility Permission…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
@@ -176,7 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
-        for item in [reverseItem, sideButtonsItem] { item.target = self; menu.addItem(item) }
+        for item in [reverseItem, smoothItem, sideButtonsItem] { item.target = self; menu.addItem(item) }
         menu.addItem(.separator())
         loginItem.target = self
         menu.addItem(loginItem)
@@ -216,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshMenu() {
         reverseItem.state = Settings.reverseScroll ? .on : .off
+        smoothItem.state = Settings.smoothScroll ? .on : .off
         sideButtonsItem.state = Settings.sideButtons ? .on : .off
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         permissionItem.isHidden = fixer.isRunning
@@ -224,6 +325,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleReverse() {
         Settings.reverseScroll.toggle()
+        refreshMenu()
+    }
+
+    @objc private func toggleSmooth() {
+        Settings.smoothScroll.toggle()
         refreshMenu()
     }
 
